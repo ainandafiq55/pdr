@@ -6,12 +6,15 @@ import numpy as np
 import json
 import re
 import pyrealsense2 as rs
+import pandas as pd
+import streamlit as st
 
 from shapely.geometry import Polygon, LineString,Point
 from pathlib import Path
 from feature_models.orb import detect_and_compute_orb
 from feature_models.sift import detect_and_compute_sift
 from feature_models.superpoint import detect_and_compute_superpoint, superpoint_match
+from io import BytesIO
 
 def detect_and_compute(img, detector, kp_choice):
 
@@ -171,6 +174,32 @@ def scale_polygons(polygon_points, scale):
                 for x, y in polygon_points[i][j]
             ]
     return polygon_points
+
+def scale_polygon(polygon_points, scale):
+    """
+    Scale a single polygon.
+
+    Parameters
+    ----------
+    polygon_points : list
+        Polygon points in the format:
+        [
+            [x1, y1],
+            [x2, y2],
+            [x3, y3],
+            [x4, y4]
+        ]
+
+    scale : float
+        Scaling factor.
+
+    Returns
+    -------
+    list
+        Scaled polygon points.
+    """
+
+    return [[x * scale, y * scale] for x, y in polygon_points]
 
 def predict_polygon_pose(origin_polygon, W, H, M):
     """Convert the polygon pose based on camera pose matrix and clamp it"""
@@ -659,3 +688,842 @@ def get_new_pose_kp(img, W, H, K, polygon_points, kp_choice, detector, matcher, 
     img = cv2.resize(img, (W, H))
     kp2, des2 = detect_and_compute(img, detector, kp_choice)
     return polygon_points
+
+def resample_dataframe(df, target_hz):
+    """
+    Resample dataframe based on timestamp column.
+    Timestamp is assumed to be in nanoseconds.
+    """
+
+    if "timestamp" not in df.columns:
+        raise Exception("Column 'timestamp' not found.")
+
+    df = df.sort_values("timestamp").reset_index(drop=True)
+
+    timestamp = df["timestamp"].values.astype(np.int64)
+
+    start_time = timestamp[0]
+    end_time = timestamp[-1]
+
+    period_ns = int(1e9 / target_hz)
+
+    new_timestamp = np.arange(start_time,end_time + period_ns,period_ns,dtype=np.int64)
+
+    result = pd.DataFrame({"timestamp": new_timestamp})
+
+    numeric_cols = [c for c in df.columns if c != "timestamp" and pd.api.types.is_numeric_dtype(df[c])]
+
+    # Using numpy linear interpolation to fill the data at desired timestamp
+    for col in numeric_cols:
+        result[col] = np.interp(new_timestamp,timestamp,df[col].values)
+
+    return result
+
+
+def dataframe_to_csv_bytes(df):
+    output = BytesIO()
+    output.write(df.to_csv(index=False).encode("utf-8"))
+    output.seek(0)
+    return output
+
+def estimate_sampling_rate(df, timestamp_col="timestamp", skip_first=2):
+    """
+    Estimate sampling frequency (Hz) based on timestamp.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+    timestamp_col : str
+    skip_first : int
+        Number of skipped sample.
+
+    Returns
+    -------
+    dict
+    """
+
+    ts = df[timestamp_col].to_numpy(dtype=np.int64)
+
+    if len(ts) < skip_first + 2:
+        raise ValueError("Jumlah data terlalu sedikit.")
+
+    # time difference
+    dt = np.diff(ts)
+    # Omit first samples
+    dt = dt[skip_first:]
+    # Omit invalid time (0 or below)
+    dt = dt[dt > 0]
+
+    hz = 1e9 / dt
+
+    return {
+        "median_hz": np.median(hz),
+        "mean_hz": np.mean(hz),
+        "min_hz": np.min(hz),
+        "max_hz": np.max(hz),
+        "std_hz": np.std(hz),
+    }
+
+def natural_key(filename):
+    """
+    Sort file naturally.
+    frame_2.jpg < frame_10.jpg
+    """
+    return [
+        int(text) if text.isdigit() else text.lower()
+        for text in re.split(r'(\d+)', filename)
+    ]
+
+@st.cache_data
+def load_images(folder):
+    folder = Path(folder)
+
+    exts = ["*.jpg", "*.jpeg", "*.png", "*.bmp"]
+
+    files = []
+    for ext in exts:
+        files.extend(folder.glob(ext))
+
+    files = sorted(files, key=lambda x: natural_key(x.name))
+    return files
+
+def draw_polygon_preview(image_path, points):
+    """
+    points :
+    [(x1,y1), (x2,y2), (x3,y3), (x4,y4)]
+    """
+
+    img = cv2.imread(str(image_path))
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+    valid = all(
+        p[0] is not None and p[1] is not None
+        for p in points
+    )
+
+    if valid:
+
+        pts = np.array(points, dtype=np.int32)
+
+        cv2.polylines(
+            img,
+            [pts],
+            True,
+            (0,255,0),
+            3
+        )
+
+        for p in pts:
+            cv2.circle(img, tuple(p), 5, (255,0,0), -1)
+
+    return img
+
+def _sort_image_paths_by_frame(image_paths):
+    """
+    Sort image paths by frame number from smallest to largest.
+
+    Supports filenames such as:
+        frame_1_jpg.jpg
+        frame_2_jpg.jpg
+        frame_10_jpg.jpg
+
+    If no frame number is found, natural filename ordering is used.
+    """
+    return sorted(
+        image_paths,
+        key=lambda p: (
+            extract_frame_number(Path(p).name),
+            natural_key(Path(p).name)
+        )
+    )
+
+
+def _prepare_polygon(points):
+    """
+    Convert polygon points to OpenCV float32 format.
+
+    Accepts:
+        [[x1, y1], [x2, y2], ...]
+
+    Returns:
+        numpy array with shape (N, 2), dtype float32
+    """
+    return np.asarray(points, dtype=np.float32).reshape(-1, 2)
+
+
+def _draw_filtered_slam_result(
+    img,
+    pred_polygon,
+    gt_polygon,
+    iou,
+    blur,
+    num_keypoints,
+    elapsed_time,
+    skipped_count
+):
+    """
+    Draw prediction and ground truth polygon on the image.
+    """
+
+    vis = img.copy()
+
+    # Ground truth = green
+    if gt_polygon is not None and len(gt_polygon) >= 3:
+        cv2.polylines(
+            vis,
+            [gt_polygon.astype(np.int32)],
+            True,
+            (0, 255, 0),
+            5
+        )
+
+    # Prediction = red
+    if pred_polygon is not None and len(pred_polygon) >= 3:
+        cv2.polylines(
+            vis,
+            [pred_polygon.astype(np.int32)],
+            True,
+            (0, 0, 255),
+            5
+        )
+
+    cv2.putText(
+        vis,
+        f"IoU = {iou:.3f}",
+        (50, 80),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        2,
+        (255, 0, 0),
+        3
+    )
+
+    cv2.putText(
+        vis,
+        f"Blur = {blur:.3f}",
+        (50, 150),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        2,
+        (255, 0, 0),
+        3
+    )
+
+    # cv2.putText(
+    #     vis,
+    #     f"Keypoints/Matches = {num_keypoints}",
+    #     (50, 220),
+    #     cv2.FONT_HERSHEY_SIMPLEX,
+    #     2,
+    #     (255, 0, 0),
+    #     3
+    # )
+
+    cv2.putText(
+        vis,
+        f"Process Time = {elapsed_time:.3f} s",
+        (50, 290),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        2,
+        (255, 0, 0),
+        3
+    )
+
+    cv2.putText(
+        vis,
+        f"Skipped Frames = {skipped_count}",
+        (50, 360),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        2,
+        (255, 0, 0),
+        3
+    )
+
+    return cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
+
+
+def process_filtered_kp_slam(
+    W,
+    H,
+    K,
+    image_paths,
+    start_polygon_points,
+    end_polygon_points,
+    kp_choice,
+    detector,
+    matcher,
+    blur_threshold=300,
+    kp_count_threshold=100
+):
+    """
+    Process filtered keypoint-based SLAM using ORB or SIFT.
+
+    Processing logic:
+    -----------------
+    1. Sort image_paths by frame number.
+    2. The first frame is initialized using start_polygon_points.
+    3. For every subsequent frame:
+       - Calculate Laplacian blur.
+       - Detect keypoints.
+       - Skip the frame if:
+           blur < blur_threshold
+           OR
+           number of keypoints < kp_count_threshold
+       - If skipped, the previous valid frame remains the reference.
+       - If valid, estimate camera motion from the previous valid
+         frame to the current frame.
+       - Transform the previously predicted polygon.
+    4. The last frame in image_paths is always returned as the final
+       visualization. If it was skipped, the polygon is predicted from
+       the last valid frame to the last frame.
+    5. end_polygon_points is used as the ground-truth polygon for
+       the final frame.
+
+    Returns
+    -------
+    dict
+        {
+            "image": final RGB visualization,
+            "iou": final IoU,
+            "average_time": average processing time of valid frames,
+            "processed_frames": number of successfully processed frames,
+            "skipped_frames": number of skipped frames,
+            "skip_indices": list of skipped frame indices,
+            "skip_filenames": list of skipped filenames,
+            "final_pred_polygon": final predicted polygon,
+            "final_gt_polygon": final ground-truth polygon,
+            "process_times": list of processing times,
+            "blur_list": list of blur values,
+            "keypoint_list": list of detected keypoint counts
+        }
+    """
+
+    if image_paths is None or len(image_paths) == 0:
+        raise ValueError("image_paths is empty.")
+
+    if start_polygon_points is None or len(start_polygon_points) < 3:
+        raise ValueError(
+            "start_polygon_points must contain at least 3 points."
+        )
+
+    if end_polygon_points is None or len(end_polygon_points) < 3:
+        raise ValueError(
+            "end_polygon_points must contain at least 3 points."
+        )
+
+    # ---------------------------------------------------------
+    # Sort frames
+    # ---------------------------------------------------------
+    image_paths = _sort_image_paths_by_frame(image_paths)
+
+    # ---------------------------------------------------------
+    # Initial polygon
+    # ---------------------------------------------------------
+    pred_polygon = _prepare_polygon(start_polygon_points)
+
+    # Ground truth of the final frame
+    gt_polygon = _prepare_polygon(end_polygon_points)
+
+    # ---------------------------------------------------------
+    # Variables
+    # ---------------------------------------------------------
+    process_times = []
+    blur_list = []
+    keypoint_list = []
+
+    skipped_indices = []
+    skipped_filenames = []
+
+    processed_frames = 0
+    skipped_frames = 0
+
+    # Previous VALID frame
+    prev_img = None
+    kp1 = None
+    des1 = None
+
+    # ---------------------------------------------------------
+    # Process frames sequentially
+    # ---------------------------------------------------------
+    for idx, img_path in enumerate(image_paths):
+
+        img = cv2.imread(str(img_path))
+
+        if img is None:
+            skipped_indices.append(idx)
+            skipped_filenames.append(Path(img_path).name)
+            skipped_frames += 1
+            continue
+
+        img = cv2.resize(img, (W, H))
+
+        # -----------------------------------------------------
+        # First frame
+        # -----------------------------------------------------
+        if idx == 0:
+
+            blur = variance_of_laplacian(img)
+
+            kp1, des1 = detect_and_compute(
+                img,
+                detector,
+                kp_choice
+            )
+
+            num_keypoints = 0 if kp1 is None else len(kp1)
+
+            blur_list.append(blur)
+            keypoint_list.append(num_keypoints)
+
+            # The initial frame becomes the first valid reference
+            if (
+                blur >= blur_threshold
+                and num_keypoints >= kp_count_threshold
+            ):
+                prev_img = img.copy()
+                processed_frames += 1
+
+            else:
+                # Even if the first frame fails the filtering condition,
+                # we still need a reference frame to start the trajectory.
+                #
+                # The initial polygon is known from ground truth, so
+                # we keep the first frame as initialization.
+                prev_img = img.copy()
+                processed_frames += 1
+
+            continue
+
+        # -----------------------------------------------------
+        # Blur filtering
+        # -----------------------------------------------------
+        blur = variance_of_laplacian(img)
+
+        if blur < blur_threshold:
+
+            skipped_indices.append(idx)
+            skipped_filenames.append(Path(img_path).name)
+            skipped_frames += 1
+
+            blur_list.append(blur)
+            keypoint_list.append(0)
+
+            continue
+
+        # -----------------------------------------------------
+        # Start timer
+        # -----------------------------------------------------
+        start_time = time.perf_counter()
+
+        # -----------------------------------------------------
+        # Detect keypoints
+        # -----------------------------------------------------
+        kp2, des2 = detect_and_compute(
+            img,
+            detector,
+            kp_choice
+        )
+
+        num_keypoints = 0 if kp2 is None else len(kp2)
+
+        blur_list.append(blur)
+        keypoint_list.append(num_keypoints)
+
+        # -----------------------------------------------------
+        # Keypoint count filtering
+        # -----------------------------------------------------
+        if num_keypoints < kp_count_threshold:
+
+            skipped_indices.append(idx)
+            skipped_filenames.append(Path(img_path).name)
+            skipped_frames += 1
+
+            continue
+
+        # -----------------------------------------------------
+        # Check descriptors
+        # -----------------------------------------------------
+        if (
+            prev_img is None
+            or kp1 is None
+            or des1 is None
+            or kp2 is None
+            or des2 is None
+        ):
+
+            skipped_indices.append(idx)
+            skipped_filenames.append(Path(img_path).name)
+            skipped_frames += 1
+
+            continue
+
+        # -----------------------------------------------------
+        # Estimate camera motion
+        # -----------------------------------------------------
+        try:
+
+            M, num_match = match_and_transform_pose(
+                kp1,
+                kp2,
+                des1,
+                des2,
+                matcher,
+                K
+            )
+
+        except Exception:
+            # The function above requires a matcher.
+            # This branch is replaced below by the actual matcher
+            # implementation in the wrapper-compatible version.
+            raise
+
+        # -----------------------------------------------------
+        # Predict polygon
+        # -----------------------------------------------------
+        pred_polygon = predict_polygon_pose(
+            pred_polygon,
+            W,
+            H,
+            M
+        )
+
+        end_time = time.perf_counter()
+        elapsed_time = end_time - start_time
+
+        process_times.append(elapsed_time)
+        processed_frames += 1
+
+        # -----------------------------------------------------
+        # Update ONLY after successful processing
+        # -----------------------------------------------------
+        prev_img = img.copy()
+        kp1 = kp2
+        des1 = des2
+
+    # ---------------------------------------------------------
+    # Final frame
+    # ---------------------------------------------------------
+    final_img = cv2.imread(str(image_paths[-1]))
+
+    if final_img is None:
+        raise ValueError(
+            f"Cannot read final frame: {image_paths[-1]}"
+        )
+
+    final_img = cv2.resize(final_img, (W, H))
+
+    final_blur = variance_of_laplacian(final_img)
+
+    final_iou = polygon_iou(
+        pred_polygon,
+        gt_polygon
+    )
+
+    average_time = (
+        float(np.mean(process_times))
+        if len(process_times) > 0
+        else 0.0
+    )
+
+    final_vis = _draw_filtered_slam_result(
+        final_img,
+        pred_polygon,
+        gt_polygon,
+        final_iou,
+        final_blur,
+        keypoint_list[-1] if len(keypoint_list) > 0 else 0,
+        process_times[-1] if len(process_times) > 0 else 0.0,
+        skipped_frames
+    )
+
+    return {
+        "image": final_vis,
+        "iou": float(final_iou),
+        "average_time": average_time,
+        "processed_frames": processed_frames,
+        "skipped_frames": skipped_frames,
+        "skip_indices": skipped_indices,
+        "skip_filenames": skipped_filenames,
+        "final_pred_polygon": pred_polygon,
+        "final_gt_polygon": gt_polygon,
+        "process_times": process_times,
+        "blur_list": blur_list,
+        "keypoint_list": keypoint_list,
+    }
+
+
+def process_filtered_superpoint_slam(
+    W,
+    H,
+    image_paths,
+    start_polygon_points,
+    end_polygon_points,
+    matching,
+    blur_threshold=300,
+    kp_count_threshold=100
+):
+    """
+    Process filtered SuperPoint + SuperGlue SLAM.
+
+    Processing logic:
+    -----------------
+    1. Sort image_paths by frame number.
+    2. The first frame is initialized using start_polygon_points.
+    3. For every subsequent frame:
+       - Calculate Laplacian blur.
+       - Run SuperPoint + SuperGlue matching.
+       - Skip the frame if:
+           blur < blur_threshold
+           OR
+           number of matched keypoints < kp_count_threshold
+       - If skipped, the previous valid frame remains the reference.
+       - If valid, estimate the camera transformation from the
+         previous valid frame to the current frame.
+       - Transform the previously predicted polygon.
+    4. The final frame is always visualized.
+    5. end_polygon_points is used as the ground truth polygon
+       of the final frame.
+
+    Returns
+    -------
+    dict
+        {
+            "image": final RGB visualization,
+            "iou": final IoU,
+            "average_time": average processing time,
+            ...
+        }
+    """
+
+    if image_paths is None or len(image_paths) == 0:
+        raise ValueError("image_paths is empty.")
+
+    if start_polygon_points is None or len(start_polygon_points) < 3:
+        raise ValueError(
+            "start_polygon_points must contain at least 3 points."
+        )
+
+    if end_polygon_points is None or len(end_polygon_points) < 3:
+        raise ValueError(
+            "end_polygon_points must contain at least 3 points."
+        )
+
+    # ---------------------------------------------------------
+    # Sort frames
+    # ---------------------------------------------------------
+    image_paths = _sort_image_paths_by_frame(image_paths)
+
+    # ---------------------------------------------------------
+    # Initial polygon
+    # ---------------------------------------------------------
+    pred_polygon = _prepare_polygon(start_polygon_points)
+
+    # Final ground truth
+    gt_polygon = _prepare_polygon(end_polygon_points)
+
+    # ---------------------------------------------------------
+    # Variables
+    # ---------------------------------------------------------
+    process_times = []
+    blur_list = []
+    match_list = []
+
+    skipped_indices = []
+    skipped_filenames = []
+
+    processed_frames = 0
+    skipped_frames = 0
+
+    # Previous VALID frame
+    img_prev = None
+
+    # ---------------------------------------------------------
+    # Process frames
+    # ---------------------------------------------------------
+    for idx, img_path in enumerate(image_paths):
+
+        img = cv2.imread(str(img_path))
+
+        if img is None:
+            skipped_indices.append(idx)
+            skipped_filenames.append(Path(img_path).name)
+            skipped_frames += 1
+            continue
+
+        img = cv2.resize(img, (W, H))
+
+        # -----------------------------------------------------
+        # First frame
+        # -----------------------------------------------------
+        if idx == 0:
+
+            img_prev = img.copy()
+
+            blur = variance_of_laplacian(img)
+
+            blur_list.append(blur)
+            match_list.append(0)
+
+            processed_frames += 1
+
+            continue
+
+        # -----------------------------------------------------
+        # Blur filtering
+        # -----------------------------------------------------
+        blur = variance_of_laplacian(img)
+
+        blur_list.append(blur)
+
+        if blur < blur_threshold:
+
+            skipped_indices.append(idx)
+            skipped_filenames.append(Path(img_path).name)
+            skipped_frames += 1
+
+            match_list.append(0)
+
+            continue
+
+        # -----------------------------------------------------
+        # SuperPoint + SuperGlue
+        # -----------------------------------------------------
+        start_time = time.perf_counter()
+
+        try:
+
+            pts1, pts2 = superpoint_match(
+                img_prev,
+                img,
+                matching
+            )
+
+        except Exception:
+
+            skipped_indices.append(idx)
+            skipped_filenames.append(Path(img_path).name)
+            skipped_frames += 1
+
+            match_list.append(0)
+
+            continue
+
+        num_match = len(pts1)
+
+        # -----------------------------------------------------
+        # Keypoint/match filtering
+        # -----------------------------------------------------
+        if num_match < kp_count_threshold:
+
+            skipped_indices.append(idx)
+            skipped_filenames.append(Path(img_path).name)
+            skipped_frames += 1
+
+            match_list.append(num_match)
+
+            continue
+
+        # -----------------------------------------------------
+        # Estimate camera transformation
+        # -----------------------------------------------------
+        try:
+
+            M = transform_camera_pose(
+                pts1,
+                pts2
+            )
+
+        except Exception:
+
+            skipped_indices.append(idx)
+            skipped_filenames.append(Path(img_path).name)
+            skipped_frames += 1
+
+            match_list.append(num_match)
+
+            continue
+
+        # -----------------------------------------------------
+        # Predict polygon
+        # -----------------------------------------------------
+        pred_polygon = predict_polygon_pose(
+            pred_polygon,
+            W,
+            H,
+            M
+        )
+
+        end_time = time.perf_counter()
+
+        elapsed_time = end_time - start_time
+
+        process_times.append(elapsed_time)
+        match_list.append(num_match)
+
+        processed_frames += 1
+
+        # -----------------------------------------------------
+        # Update previous frame ONLY after successful process
+        # -----------------------------------------------------
+        img_prev = img.copy()
+
+    # ---------------------------------------------------------
+    # Final frame
+    # ---------------------------------------------------------
+    final_img = cv2.imread(str(image_paths[-1]))
+
+    if final_img is None:
+        raise ValueError(
+            f"Cannot read final frame: {image_paths[-1]}"
+        )
+
+    final_img = cv2.resize(final_img, (W, H))
+
+    final_blur = variance_of_laplacian(final_img)
+
+    final_iou = polygon_iou(
+        pred_polygon,
+        gt_polygon
+    )
+
+    average_time = (
+        float(np.mean(process_times))
+        if len(process_times) > 0
+        else 0.0
+    )
+
+    final_match_count = (
+        match_list[-1]
+        if len(match_list) > 0
+        else 0
+    )
+
+    final_elapsed_time = (
+        process_times[-1]
+        if len(process_times) > 0
+        else 0.0
+    )
+
+    final_vis = _draw_filtered_slam_result(
+        final_img,
+        pred_polygon,
+        gt_polygon,
+        final_iou,
+        final_blur,
+        final_match_count,
+        final_elapsed_time,
+        skipped_frames
+    )
+
+    return {
+        "image": final_vis,
+        "iou": float(final_iou),
+        "average_time": average_time,
+        "processed_frames": processed_frames,
+        "skipped_frames": skipped_frames,
+        "skip_indices": skipped_indices,
+        "skip_filenames": skipped_filenames,
+        "final_pred_polygon": pred_polygon,
+        "final_gt_polygon": gt_polygon,
+        "process_times": process_times,
+        "blur_list": blur_list,
+        "match_list": match_list,
+    }

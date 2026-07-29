@@ -1,46 +1,162 @@
 import streamlit as st
-import numpy as np
-import cv2 
-import inspect
+from pathlib import Path
+from PIL import Image
 
 from utils import *
 st.title("Keypoints Competition")
 st.write("This page is to select which keypoint is perform best")
 
-st.header("Reference image selection") 
+st.header("Video Frame Folder Selection") 
 
-start_image_name = st.text_input(
-    "Type the name of the first starting frame that has been annotated",
-    r"frame_0_jpg.rf.d61fa0abf446845c21e89849ebf46358.jpg"
-)
-end_image_name = st.text_input(
-    "Type the name of the last ending frame that has been annotated",
-    r"frame_369_jpg.rf.28d5a1955d52f033f8b0599870152f73.jpg"
-)
+folder_path = st.text_input("Image Folder", "D:/Media/doctor related/pdr record frames/lab-toilet_back-camera-face-front/frame_2026-04-13-14-42-44-371")
 
-reference_image_annotation = st.file_uploader(
-    "Choose the bbox annotation for the reference images",
-    type=["json"]
-)
+if folder_path:
 
-st.header("Frames selection") 
-st.write("Please put image frames folder during walking after the starting image until the end of walking")
-image_frames_folder = st.text_input(
-    "Image frames path",
-    r"D:/Media/doctor related/pdr record frames/lab-toilet_back-camera-face-front/frame_2026-04-13-14-42-44-371"
-)
-end_frame_name = st.text_input(
-    "Type the name of the last ending frame (most likely same with the annotated ending frame)",
-    r"frame_369.jpg"
-)
+    folder = Path(folder_path)
 
-if all(x is not None for x in (start_image_name, end_image_name, reference_image_annotation, image_frames_folder)):
-    st.write("Please upload the json file first!")
-else :
-    # Get test polygon points for start and end images
-    start_image_polygon_points = get_polygon_points(start_image_name,reference_image_annotation)
-    end_image_polygon_points = get_polygon_points(end_image_name,reference_image_annotation)
+    if not folder.exists():
+        st.error("Folder does not exist.")
+        st.stop()
 
+    image_files = load_images(folder_path)
+
+    if len(image_files) == 0:
+        st.warning("No images found.")
+        st.stop()
+
+    filenames = [f.name for f in image_files]
+
+    # ========================================================
+    # Frame Selection
+    # ========================================================
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        start_frame = st.selectbox("Start Frame",filenames,index=0)
+
+    start_idx = filenames.index(start_frame)
+    available_end = filenames[start_idx:]
+
+    with col2:
+
+        default_end = len(available_end) - 1
+        end_frame = st.selectbox("End Frame",available_end,index=default_end)
+
+    end_idx = filenames.index(end_frame)
+    selected_files = image_files[start_idx:end_idx + 1]
+
+    st.markdown("---")
+
+    # ========================================================
+    # Preview Table
+    # ========================================================
+
+    st.subheader("Frame Preview")
+
+preview_container = st.container(height=400, border=True)
+
+with preview_container:
+
+    header1, header2, header3 = st.columns([2,4,1])
+
+    header1.markdown("**Preview**")
+    header2.markdown("**Filename**")
+    header3.markdown("**Description**")
+
+    st.markdown("---")
+
+    for i, img_path in enumerate(selected_files):
+
+        cols = st.columns([2,4,1])
+
+        with cols[0]:
+
+            if i == 0 or i == len(selected_files)-1:
+                img = Image.open(img_path)
+                st.image(img, width=50)
+
+        with cols[1]:
+            st.write(img_path.name)
+
+        with cols[2]:
+
+            if i == 0:
+                st.success("Start")
+
+            elif i == len(selected_files)-1:
+                st.error("End")
+
+st.markdown("---")
+st.subheader("Initial Bounding Box")
+
+left_col, right_col = st.columns(2)
+with left_col:
+
+    st.markdown("### Start Frame")
+
+    start_img = image_files[start_idx]
+
+    point_names = [
+        "Top Left",
+        "Top Right",
+        "Bottom Right",
+        "Bottom Left"
+    ]
+
+    start_polygon = []
+
+    for i, name in enumerate(point_names):
+
+        c1, c2 = st.columns(2)
+
+        with c1:
+            x = st.number_input(f"{name} X",min_value=0,key=f"start_x_{i}")
+
+        with c2:
+            y = st.number_input(f"{name} Y",min_value=0,key=f"start_y_{i}")
+
+        start_polygon.append([x, y])
+
+    preview = draw_polygon_preview(
+        start_img,
+        start_polygon
+    )
+
+    st.image(preview,caption=start_img.name,use_container_width=True)
+
+with right_col:
+    st.markdown("### End Frame")
+    end_img = image_files[end_idx]
+
+    point_names = [
+        "Top Left",
+        "Top Right",
+        "Bottom Right",
+        "Bottom Left"
+    ]
+
+    end_polygon = []
+
+    for i, name in enumerate(point_names):
+        c1, c2 = st.columns(2)
+
+        with c1:
+            x = st.number_input(f"{name} X",min_value=0,key=f"end_x_{i}")
+        with c2:
+            y = st.number_input(f"{name} Y",min_value=0,key=f"end_y_{i}")
+        end_polygon.append([x, y])
+
+    preview = draw_polygon_preview(end_img,end_polygon)
+
+    st.image(preview,caption=end_img.name,use_container_width=True)
+
+start_ready = all(x > 0 or y > 0 for x, y in start_polygon)
+
+end_ready = all(x > 0 or y > 0 for x, y in end_polygon)
+
+if start_ready and end_ready:
+    st.markdown("---")
     # Camera instrinsic features
     st.header("Camera Instrinsic Value Settings") 
     st.write("K value")
@@ -111,15 +227,19 @@ else :
         matcher_options[kp_choice]
     )
 
-    detector = None
-    if st.button("Process"):        
+    blur_threshold = st.number_input("Laplacian blur threshold",min_value=0,value=300,step=1)
+    kp_count_threshold = st.number_input("Minimum keypoints count threshold",min_value=0,value=100,step=1)
+
+    if st.button("Process",use_container_width=True):
+        scaled_start_polygon = scale_polygon(start_polygon, scale)
+        scaled_end_polygon = scale_polygon(end_polygon, scale)
+
         if kp_choice == "SuperPoint":
             # Superpoint based proces
             from feature_models.superpoint import create
             matching = create()
             
-            polygon_points = scale_polygons(polygon_points, scale)
-            result = process_superpoint_slam(W=W,H=H,K=K,image_paths=image_paths,polygon_points=polygon_points,matching=matching,)
+            result = process_filtered_superpoint_slam(W=W,H=H,image_paths=selected_files,start_polygon_points=scaled_start_polygon,end_polygon_points=scaled_end_polygon,matching=matching, blur_threshold=blur_threshold, kp_count_threshold=kp_count_threshold)
 
         else :
             if kp_choice == "ORB" :
@@ -130,14 +250,9 @@ else :
             
             detector, matcher = create()
 
-            # Drawn images results, Mean IOU, median, min, max
-            polygon_points = scale_polygons(polygon_points, scale)
-            result = process_kp_slam(W,H,K,image_paths, polygon_points, kp_choice, detector, matcher)
+            result = process_filtered_kp_slam(W=W,H=H,K=K,image_paths=selected_files,start_polygon_points=scaled_start_polygon,end_polygon_points=scaled_end_polygon,kp_choice=kp_choice, detector=detector, matcher=matcher, blur_threshold=blur_threshold, kp_count_threshold=kp_count_threshold)
 
-        st.metric("Mean IoU", f"{result['mean_iou']:.3f}")
-        st.metric("Median IoU", f"{result['median_iou']:.3f}")
-        st.metric("Min IoU", f"{result['min_iou']:.3f}")
-        st.metric("Max IoU", f"{result['max_iou']:.3f}")
-
-        for img in result["images"]:
-            st.image(img)
+        st.metric("Final IoU", f"{result['iou']:.3f}")
+        st.metric("Average Time", f"{result['average_time']}")
+        st.metric("Skipped Frames", f"{result['skipped_frames']}")
+        st.image(result["image"])
