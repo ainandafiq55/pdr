@@ -1,3 +1,4 @@
+import csv
 import time
 import folium
 import math
@@ -9,6 +10,7 @@ import pyrealsense2 as rs
 import pandas as pd
 import streamlit as st
 
+from ultralytics import YOLO
 from shapely.geometry import Polygon, LineString,Point
 from pathlib import Path
 from feature_models.orb import detect_and_compute_orb
@@ -48,6 +50,12 @@ def knn_match_features(des1, des2, matcher, ratio=0.75):
 
     return good_matches
 
+def find_essential_matrix_superpoint(pts1, pts2, K):
+    """Ransac filter for find essential matrix between kp matches"""
+    E, mask = cv2.findEssentialMat(pts1, pts2, K, method=cv2.RANSAC, prob=0.999, threshold=1.0)
+    if E is None: raise ValueError("Essential matrix estimation failed.")
+    return E, mask
+
 def find_essential_matrix(matches, kp1, kp2, K):
     """Ransac filter for find essential matrix between kp matches"""
     pts1 = np.float32([kp1[m.queryIdx].pt for m in matches]).reshape(-1, 2)
@@ -57,7 +65,7 @@ def find_essential_matrix(matches, kp1, kp2, K):
 
 def recover_camera_pose(E, pts1, pts2, K, mask):
     """Estimate camera pose from essential matrix"""
-    _, R, t, _ = cv2.recoverPose(E, pts1, pts2, K)
+    _, R, t, _ = cv2.recoverPose(E, pts1, pts2, K, mask)
     return R, t
 
 def transform_camera_pose(pts1, pts2):
@@ -384,9 +392,12 @@ def process_superpoint_slam(W,H,K,image_paths,polygon_points,matching,):
         "match_list":num_match_list,
     }
 
-def process_bag2pose(bag_path, start_lat, start_lon, start_azimuth):
+def load_t265_bag(bag_path):
     config = rs.config()
     config.enable_device_from_file(bag_path, repeat_playback=False)
+    config.enable_stream(rs.stream.pose)
+    config.enable_stream(rs.stream.gyro)
+    config.enable_stream(rs.stream.accel)
 
     pipeline = rs.pipeline()
     profile = pipeline.start(config)
@@ -395,33 +406,73 @@ def process_bag2pose(bag_path, start_lat, start_lon, start_azimuth):
     playback = device.as_playback()
     playback.set_real_time(False)
 
-    poses = []
+    pose_data = []
+    gyro_data = []
+    accel_data = []
+
+    first_timestamp = None
 
     try:        
         print("Reading bag...")
         while True:
             frames = pipeline.wait_for_frames()
 
+            timestamp = (frames.get_timestamp() / 1000.0)
+            if first_timestamp is None:
+                first_timestamp = timestamp
+            time = (timestamp - first_timestamp)
+
+            # get pose
             pose = frames.get_pose_frame()
-
             if pose:
-                data = pose.get_pose_data()
+                p = pose.get_pose_data()
 
-                poses.append([
-                    data.translation.x,
-                    data.translation.y,
-                    data.translation.z,
-                    data.rotation.w,
-                    data.rotation.x,
-                    data.rotation.y,
-                    data.rotation.z
-                ])
+                pose_data.append({
+                    "timestamp": timestamp,
+                    "time": time,
+                    "tx": p.translation.x,
+                    "ty": p.translation.y,
+                    "tz": p.translation.z,
 
+                    "qx": p.rotation.x,
+                    "qy": p.rotation.y,
+                    "qz": p.rotation.z,
+                    "qw": p.rotation.w
+                })  
+                
+            gyro = frames.first_or_default(rs.stream.gyro)
+            if gyro:
+
+                g = gyro.as_motion_frame() \
+                        .get_motion_data()
+
+                gyro_data.append({
+
+                    "timestamp": timestamp,
+
+                    "time": time,
+
+                    "x": g.x,
+                    "y": g.y,
+                    "z": g.z,
+
+                    "gyro_mag":
+                        np.sqrt(
+                            g.x**2 +
+                            g.y**2 +
+                            g.z**2
+                        )
+
+                })
     except RuntimeError:
         pass
 
     pipeline.stop()
-    print("Finished reading")
+    print("Finished reading bag")
+    return pose_data
+
+def process_bag2pose(bag_path, start_lat, start_lon, start_azimuth):
+    poses = load_t265_bag(bag_path)
 
     ## Convert to route
     lat = start_lat
@@ -1526,4 +1577,724 @@ def process_filtered_superpoint_slam(
         "process_times": process_times,
         "blur_list": blur_list,
         "match_list": match_list,
+    }
+
+def get_yolo_seg(image, model_path, conf=0.25, device="cuda"):
+    """
+    Run YOLO26-Seg inference on a single image.
+
+    Args:
+        image (numpy.ndarray): Input image (BGR, OpenCV format).
+        model_path (str): Path to YOLO26-Seg model (.pt).
+        conf (float): Confidence threshold.
+        device (str | None): "cpu", "cuda", "0", dll.
+
+    Returns:
+        ultralytics.engine.results.Results:
+            Prediction result.
+    """
+    model = YOLO(model_path)
+
+    results = model.predict(
+        source=image,
+        conf=conf,
+        device=device,
+        verbose=False
+    )
+
+    return results[0]
+
+def get_largest_segmentation(results, class_id=0):
+    """
+    Take object from certain class with the largest segmentation region.
+
+    Args:
+        results: ultralytics.engine.results.Results
+        class_id (int): Class.
+
+    Returns:
+        dict or None:
+            {
+                "index": object index results,
+                "mask": binary mask (H, W),
+                "polygon": polygon (Nx2),
+                "box": xyxy,
+                "confidence": confidence,
+                "area": mask region (pixel)
+            }
+    """
+
+    if results.masks is None:
+        return None
+
+    masks = results.masks.data.cpu().numpy()
+    classes = results.boxes.cls.cpu().numpy().astype(int)
+    boxes = results.boxes.xyxy.cpu().numpy()
+    confs = results.boxes.conf.cpu().numpy()
+    polygons = results.masks.xy
+
+    largest = None
+    max_area = -1
+
+    for i in range(len(classes)):
+        if classes[i] != class_id:
+            continue
+
+        area = np.count_nonzero(masks[i])
+
+        if area > max_area:
+            max_area = area
+            largest = {
+                "index": i,
+                "mask": masks[i],
+                "polygon": polygons[i],
+                "box": boxes[i],
+                "confidence": confs[i],
+                "area": area,
+            }
+
+    return largest
+
+def get_centroid(mask):
+    """
+    Fetch centroid from segmentation mask.
+
+    Args:
+        mask : np.uint8
+
+    Returns:
+        tuple or None:
+            (cx, cy) in pixel coordinate.
+    """
+
+    M = cv2.moments(mask)
+
+    if M["m00"] == 0:
+        return None
+
+    cx = M["m10"] / M["m00"]
+    cy = M["m01"] / M["m00"]
+
+    return (cx, cy)
+
+def triangulate_points(P1, P2, pts1, pts2):
+    """Compute 3D world points from camera poses and kp matches"""
+    points_4D = cv2.triangulatePoints(P1, P2, pts1.T, pts2.T)
+    points_4D /= points_4D[3]
+    points_3D = points_4D[:3]
+    return points_3D
+
+def scale_rotation(
+    rotation: np.ndarray,
+    gain: float,
+    axes: np.ndarray,
+) -> np.ndarray:
+    """Mask and scale the X/Y/Z components of an SO(3) rotation vector."""
+    # Convert the 3x3 rotation matrix into a rotation angle.
+    # For a valid rotation matrix, cos(theta) = (trace(R) - 1) / 2.
+    cosine = np.clip((np.trace(rotation) - 1.0) / 2.0, -1.0, 1.0)
+    angle = float(np.arccos(cosine))
+    if angle < 1e-12:
+        return np.eye(3)  # Nearly zero rotation -> identity matrix
+    # Extract the rotation axis from the antisymmetric part of R.
+    skew = (rotation - rotation.T) / (2.0 * np.sin(angle))
+    rotation_axis = np.array([skew[2, 1], skew[0, 2], skew[1, 0]])
+    # Apply the axis mask and scaling factor.
+    # This keeps only the selected X/Y/Z directions and changes the rotation magnitude.
+    scaled_vector = gain * axes * angle * rotation_axis
+    scaled_angle = float(np.linalg.norm(scaled_vector))
+    if scaled_angle < 1e-12:
+        return np.eye(3)  # After masking, no effective rotation remains
+    # Normalize the scaled axis to make it a unit vector.
+    scaled_axis = scaled_vector / scaled_angle
+    # Build the skew-symmetric matrix from the new axis.
+    skew = np.array([
+        [0.0, -scaled_axis[2], scaled_axis[1]],
+        [scaled_axis[2], 0.0, -scaled_axis[0]],
+        [-scaled_axis[1], scaled_axis[0], 0.0],
+    ])
+    # Rodrigues' rotation formula to reconstruct a new rotation matrix.
+    return (
+        np.eye(3)
+        + np.sin(scaled_angle) * skew
+        + (1.0 - np.cos(scaled_angle)) * (skew @ skew)
+    )
+
+def mat_to_str(M):
+    """Convert scalar, 1D, or 2D array into readable multiline string."""
+    M = np.asarray(M)
+
+    # Skalar
+    if M.ndim == 0:
+        return f"[{M:.6f}]"
+
+    # Vektor 1D: satu baris
+    if M.ndim == 1:
+        row = "[" + " ".join(f"{v:.6f}" for v in M) + "]"
+        return row
+
+    # Matrix 2D: beberapa baris
+    rows = ["[" + " ".join(f"{v:.6f}" for v in row) + "]" for row in M]
+    return "\n".join(rows)
+
+def mask_iou(mask1, mask2):
+    """
+    Compute IoU between two binary masks (numpy arrays, same shape).
+
+    Args:
+        mask1, mask2 : np.ndarray
+            Binary/boolean mask (H, W).
+
+    Returns:
+        float : IoU value (0.0 - 1.0)
+    """
+    if mask1.shape != mask2.shape:
+        raise ValueError(
+            f"mask_iou: shape mismatch {mask1.shape} vs {mask2.shape}. "
+            "Resize both masks to the same size before calling mask_iou()."
+        )
+
+    m1 = mask1.astype(bool)
+    m2 = mask2.astype(bool)
+
+    intersection = np.logical_and(m1, m2).sum()
+    union = np.logical_or(m1, m2).sum()
+
+    if union == 0:
+        return 0.0
+
+    return float(intersection) / float(union)
+
+
+def resize_mask_to(mask, W, H):
+    """
+    Resize a binary segmentation mask to a target (W, H) so it aligns
+    with the resized video frame. YOLO-Seg mask output resolution does
+    not necessarily match the frame size used elsewhere in the pipeline.
+
+    Args:
+        mask : np.ndarray
+            Binary/float mask, any shape.
+        W, H : int
+            Target width and height (same convention as cv2.resize).
+
+    Returns:
+        np.ndarray (H, W) uint8, values in {0, 1}.
+    """
+    mask = mask.astype(np.uint8)
+
+    if mask.shape[0] != H or mask.shape[1] != W:
+        mask = cv2.resize(mask, (W, H), interpolation=cv2.INTER_NEAREST)
+
+    return mask
+
+
+def _run_superpoint_trajectory_pass(
+    video_path,
+    W, H, K,
+    matching,
+    blur_threshold=0,
+    kp_count_threshold=2,
+    yolo_model_path=None,
+    yolo_conf=0.25,
+    yolo_device="cuda",
+    seg_class_id=0,
+    seg_iou_threshold=0.7,
+    seg_centroid_dist_threshold=50.0,
+    apply_seg_filter=True,
+):
+    """
+    Satu kali proses penuh video untuk menghasilkan trajectory.
+
+    apply_seg_filter=True  -> fitur skip berbasis IoU segmentasi YOLO aktif
+                               (get_yolo_seg dipanggil, frame dengan IoU
+                               segmentasi rendah di-skip).
+    apply_seg_filter=False -> fitur skip berbasis IoU segmentasi YOLO
+                               dinonaktifkan total (get_yolo_seg TIDAK
+                               dipanggil), semua frame yang lolos blur &
+                               kp_count & pose recovery langsung
+                               diakumulasikan ke trajectory.
+    """
+
+    cap = cv2.VideoCapture(str(video_path))
+
+    if not cap.isOpened():
+        raise ValueError(f"Cannot open video: {video_path}")
+
+    process_times = []
+    blur_list = []
+    match_list = []
+
+    processed_frames = 0
+    skipped_frames = 0
+
+    img_prev = None
+
+    # -------------------------------
+    # Global pose
+    # -------------------------------
+    R_global = np.eye(3)
+    t_global = np.zeros((3, 1)) * 0.1
+
+    trajectory = []
+    trajectory.append([0.0, 0.0])
+
+    # ---------------------------------
+    # Save analysis
+    # ---------------------------------
+    R_record = []
+    t_record = []
+    R_scaled_record = []
+    R_global_record = []
+    t_global_record = []
+    frame_number = -1
+    frame_record = []
+    IoU_record = []  # 1 nilai per entri di frame_record (NaN bila tidak dihitung)
+
+    # ---------------------------------
+    # Segmentation tracking state
+    # (mengacu pada frame yang sedang tersimpan sebagai img_prev)
+    # ---------------------------------
+    seg_enabled = apply_seg_filter and (yolo_model_path is not None)
+    prev_seg_data = None  # {"mask": ..., "centroid": ...}
+
+    while True:
+
+        ret, img = cap.read()
+
+        if not ret:
+            break
+
+        # ## TODO: DELETE DEBUG AFTER EXCEL SAVING SUCCESS
+        # if frame_number == 10 :
+        #     break
+
+        frame_number += 1
+
+        img = cv2.resize(img, (W, H))
+
+        # ---------------------------------
+        # First frame
+        # ---------------------------------
+        if img_prev is None:
+
+            img_prev = img.copy()
+
+            blur = variance_of_laplacian(img)
+
+            blur_list.append(blur)
+            match_list.append(0)
+
+            processed_frames += 1
+
+            # Ambil segmentasi objek terbesar dari frame pertama
+            # sebagai acuan pembanding untuk frame berikutnya.
+            if seg_enabled:
+                seg_results = get_yolo_seg(
+                    img, yolo_model_path, conf=yolo_conf, device=yolo_device
+                )
+                largest = get_largest_segmentation(seg_results, class_id=seg_class_id)
+
+                if largest is not None:
+                    largest_mask = resize_mask_to(largest["mask"], W, H)
+                    prev_seg_data = {
+                        "mask": largest_mask,
+                        "centroid": get_centroid(largest_mask),
+                    }
+
+            continue
+
+        # ---------------------------------
+        # Blur filtering
+        # ---------------------------------
+        blur = variance_of_laplacian(img)
+        blur_list.append(blur)
+
+        if blur < blur_threshold:
+
+            skipped_frames += 1
+            match_list.append(0)
+            print("frame skipped due to blur")
+
+            continue
+
+        # ---------------------------------
+        # Matching
+        # ---------------------------------
+        start_time = time.perf_counter()
+
+        try:
+
+            pts1, pts2 = superpoint_match(img_prev, img, matching, )
+
+        except Exception:
+
+            skipped_frames += 1
+            match_list.append(0)
+
+            continue
+
+        num_match = len(pts1)
+
+        if num_match < kp_count_threshold:
+
+            skipped_frames += 1
+            match_list.append(num_match)
+            print("frame skipped due to low kp")
+
+            continue
+
+        # ---------------------------------
+        # Segmentation-based skip check
+        # ---------------------------------
+        skip_due_to_segmentation = False
+        current_largest = None
+        seg_iou_value = np.nan  # NaN jika IoU tidak sempat dihitung di frame ini
+
+        if seg_enabled:
+
+            current_seg_results = get_yolo_seg(
+                img, yolo_model_path, conf=yolo_conf, device=yolo_device
+            )
+            current_largest = get_largest_segmentation(
+                current_seg_results, class_id=seg_class_id
+            )
+
+            if prev_seg_data is not None:
+
+                # Rotasi/transform segmentasi objek terbesar frame-1
+                # menggunakan homography dari titik-titik match saat ini.
+                try:
+                    M_seg = transform_camera_pose(pts1, pts2)
+        
+                except Exception:
+        
+                    skipped_frames += 1
+                    match_list.append(num_match)
+                    print("frame skipped due to lack of matched points")
+        
+                    continue
+                
+
+                if M_seg is not None:
+
+                    warped_mask = cv2.warpPerspective(
+                        prev_seg_data["mask"], M_seg, (W, H)
+                    )
+                    warped_mask = (warped_mask > 0.5).astype(np.uint8)
+                    warped_centroid = get_centroid(warped_mask)
+
+                    if current_largest is not None and warped_centroid is not None:
+
+                        current_mask = resize_mask_to(current_largest["mask"], W, H)
+                        current_centroid = get_centroid(current_mask)
+
+                        if current_centroid is not None:
+
+                            centroid_dist = math.hypot(
+                                warped_centroid[0] - current_centroid[0],
+                                warped_centroid[1] - current_centroid[1],
+                            )
+
+                            if centroid_dist <= seg_centroid_dist_threshold:
+                                # Objek dipastikan sama -> bandingkan IoU
+                                seg_iou_value = mask_iou(warped_mask, current_mask)
+
+                                if seg_iou_value < seg_iou_threshold:
+                                    skip_due_to_segmentation = True
+
+                            # else: objek terbesar berbeda identitas ->
+                            # fitur skip tidak diterapkan, frame tetap lolos.
+
+                    # else: objek terbesar frame-1 sudah menghilang di
+                    # frame saat ini -> fitur skip tidak diterapkan,
+                    # frame tetap lolos.
+
+        if skip_due_to_segmentation:
+
+            skipped_frames += 1
+            match_list.append(num_match)
+            print("frame skipped due to low segmentation IoU")
+
+            continue
+
+        # ---------------------------------
+        # Relative camera pose
+        # ---------------------------------
+        try:
+            E, mask = find_essential_matrix_superpoint(pts1, pts2, K)
+            R, t = recover_camera_pose(E, pts1, pts2, K, mask)
+
+            R_record.append(R)
+            t_record.append(t)
+
+        except Exception:
+
+            skipped_frames += 1
+            match_list.append(num_match)
+            print("frame skipped due to failed camera pose")
+
+            continue
+
+        # ---------------------------------
+        # Accumulate pose
+        # ---------------------------------
+        # Translation scale calculated by dividing traveling distance by number of video frame.
+        t_global = t_global + R_global @ (-0.06 * t)  
+
+        R_scaled = scale_rotation(R, 1, np.array([0, 1, 1]))
+        R_global = R_global @ R_scaled.T
+
+        R_scaled_record.append(R_scaled)
+        R_global_record.append(R_global)
+        t_global_record.append(t_global)
+        frame_record.append(frame_number)
+        IoU_record.append(seg_iou_value)
+
+        trajectory.append([
+            float(t_global[0, 0]),
+            float(t_global[2, 0])
+        ])
+
+        elapsed = time.perf_counter() - start_time
+
+        process_times.append(elapsed)
+
+        match_list.append(num_match)
+
+        processed_frames += 1
+
+        img_prev = img.copy()
+
+        # ---------------------------------
+        # Update stored segmentation, mengacu pada img_prev yang baru
+        # ---------------------------------
+        if seg_enabled:
+
+            if current_largest is not None:
+                current_mask = resize_mask_to(current_largest["mask"], W, H)
+                prev_seg_data = {
+                    "mask": current_mask,
+                    "centroid": get_centroid(current_mask),
+                }
+            else:
+                prev_seg_data = None
+
+    cap.release()
+
+    trajectory = np.asarray(trajectory)
+
+    average_time = (
+        float(np.mean(process_times))
+        if len(process_times) > 0
+        else 0.0
+    )
+
+    return {
+        "trajectory": trajectory,
+        "average_time": average_time,
+        "processed_frames": processed_frames,
+        "skipped_frames": skipped_frames,
+        "process_times": process_times,
+        "blur_list": blur_list,
+        "match_list": match_list,
+        "R_record": R_record,
+        "t_record": t_record,
+        "R_scaled_record": R_scaled_record,
+        "R_global_record": R_global_record,
+        "t_global_record": t_global_record,
+        "IoU_record": IoU_record,
+        "frame_record": frame_record,
+    }
+
+
+def _save_trajectory_excel(result, output_path):
+    """
+    Simpan hasil satu pass trajectory (dari _run_superpoint_trajectory_pass)
+    ke file Excel.
+    """
+    R_record_str = [mat_to_str(R) for R in result["R_record"]]
+    R_scaled_str = [mat_to_str(R) for R in result["R_scaled_record"]]
+    R_global_str = [mat_to_str(R) for R in result["R_global_record"]]
+    t_record_str = [mat_to_str(t) for t in result["t_record"]]
+    t_global_str = [mat_to_str(t) for t in result["t_global_record"]]
+    IoU_record_str = [mat_to_str(v) for v in result["IoU_record"]]
+    trajectory_str = [mat_to_str(p) for p in result["trajectory"][1:]]
+
+    df = pd.DataFrame({
+        "frame": result["frame_record"],
+        "R_record": R_record_str,
+        "R_scaled": R_scaled_str,
+        "t_record": t_record_str,
+        "R_global": R_global_str,
+        "t_global": t_global_str,
+        "IoU_record": IoU_record_str,
+        "trajectory": trajectory_str
+    })
+
+    df.to_excel(output_path, index=False)
+
+
+def process_superpoint_trajectory(
+    video_path,
+    gt_csv_path,
+    W, H, K,
+    matching,
+    blur_threshold=0,
+    kp_count_threshold=2,
+    yolo_model_path=None,
+    yolo_conf=0.25,
+    yolo_device="cuda",
+    seg_class_id=0,
+    seg_iou_threshold=0.7,
+    seg_centroid_dist_threshold=50.0,
+    enable_seg_skip=True,
+    excel_path_yolo_filter="analysis_record_yolo_filter.xlsx",
+    excel_path_no_filter="analysis_record_no_filter.xlsx",
+):
+    """
+    Estimate 2D trajectory using SuperPoint + SuperGlue.
+
+    Fungsi ini menjalankan video sebanyak DUA KALI (dua pass independen)
+    untuk membandingkan:
+
+        1. "yolo_filter" -> fitur skip berbasis IoU segmentasi YOLO AKTIF.
+           Frame di-skip (posisi tidak diakumulasikan) apabila objek
+           segmentasi terbesar (class `seg_class_id`) pada frame
+           sebelumnya (img_prev), setelah dirotasi/ditransformasi
+           menggunakan homography M = transform_camera_pose(pts1, pts2),
+           memiliki IoU < seg_iou_threshold terhadap objek segmentasi
+           terbesar pada frame saat ini. Kesamaan objek diverifikasi
+           dulu lewat jarak centroid (<= seg_centroid_dist_threshold).
+           Jika objek terbesar frame-1 menghilang di frame saat ini,
+           ATAU identitas objeknya berbeda (jarak centroid terlalu jauh),
+           fitur skip ini TIDAK diterapkan (frame tetap diloloskan),
+           namun segmentasi frame saat ini tetap disimpan untuk
+           dibandingkan dengan frame berikutnya.
+
+        2. "no_filter" -> fitur skip berbasis IoU segmentasi YOLO
+           DIMATIKAN total (get_yolo_seg tidak dipanggil sama sekali).
+           Semua frame yang lolos blur_threshold, kp_count_threshold,
+           dan pose recovery langsung diakumulasikan ke trajectory.
+
+    Kedua pass memakai kriteria blur_threshold, kp_count_threshold, dan
+    logika essential matrix / pose recovery yang identik -- satu-satunya
+    perbedaan adalah ada/tidaknya gating berbasis segmentasi YOLO. Video
+    diproses dua kali secara independen (bukan dalam satu loop yang sama)
+    karena pass "yolo_filter" bisa menahan img_prev saat sebuah frame
+    di-skip akibat IoU rendah, sedangkan pass "no_filter" tidak pernah
+    menahan img_prev karena alasan ini -- sehingga urutan pasangan frame
+    yang di-matching (img_prev, img) bisa berbeda antara kedua pass
+    seiring berjalannya video.
+
+    Parameters (baru)
+    ------------------
+    yolo_model_path : str atau None
+        Path ke model YOLO-Seg (.pt). Jika None, pass "yolo_filter" akan
+        berperilaku sama seperti "no_filter" (karena get_yolo_seg tidak
+        bisa dipanggil).
+    yolo_conf, yolo_device : lihat get_yolo_seg().
+    seg_class_id : int
+        Class id objek yang dijadikan acuan "objek terbesar".
+    seg_iou_threshold : float
+        Batas bawah IoU untuk pass "yolo_filter" (default 0.8).
+    seg_centroid_dist_threshold : float
+        Batas jarak centroid (pixel) untuk memastikan objek terbesar
+        di frame-1 dan frame saat ini adalah objek yang sama.
+    enable_seg_skip : bool
+        Toggle on/off fitur skip berbasis segmentasi untuk pass
+        "yolo_filter" (pass "no_filter" selalu mematikan fitur ini).
+    excel_path_yolo_filter, excel_path_no_filter : str
+        Path file Excel keluaran untuk masing-masing pass. Kolom
+        "IoU_record" berisi nilai IoU segmentasi untuk setiap frame
+        yang masuk trajectory (kosong/NaN bila IoU tidak dihitung di
+        frame tersebut, mis. objek belum terdeteksi, menghilang, atau
+        identitasnya berbeda).
+
+    Returns
+    -------
+    dict
+    {
+        "trajectory_yolo_filter": Nx2 numpy array,
+        "trajectory_no_filter": Nx2 numpy array,
+        "gt_trajectory": Nx2 numpy array,
+        "yolo_filter": {
+            "average_time", "processed_frames", "skipped_frames",
+            "process_times", "blur_list", "match_list"
+        },
+        "no_filter": {
+            "average_time", "processed_frames", "skipped_frames",
+            "process_times", "blur_list", "match_list"
+        },
+    }
+    """
+
+    # Ground truth (dimuat sekali, dipakai untuk kedua pass)
+    gt_df = pd.read_csv(gt_csv_path)
+    required_cols = ["video2_frame", "x", "y"]
+    for col in required_cols:
+        if col not in gt_df.columns:
+            raise ValueError(f"Column '{col}' not found in {gt_csv_path}")
+
+    gt_df = gt_df.sort_values("video2_frame")
+    gt_trajectory = gt_df[["x", "y"]].to_numpy(dtype=np.float64)
+
+    # ---------------------------------
+    # Pass 1: dengan filter segmentasi YOLO
+    # ---------------------------------
+    result_yolo_filter = _run_superpoint_trajectory_pass(
+        video_path, W, H, K, matching,
+        blur_threshold=blur_threshold,
+        kp_count_threshold=kp_count_threshold,
+        yolo_model_path=yolo_model_path,
+        yolo_conf=yolo_conf,
+        yolo_device=yolo_device,
+        seg_class_id=seg_class_id,
+        seg_iou_threshold=seg_iou_threshold,
+        seg_centroid_dist_threshold=seg_centroid_dist_threshold,
+        apply_seg_filter=enable_seg_skip,
+    )
+
+    # ---------------------------------
+    # Pass 2: tanpa filter segmentasi YOLO
+    # ---------------------------------
+    result_no_filter = _run_superpoint_trajectory_pass(
+        video_path, W, H, K, matching,
+        blur_threshold=blur_threshold,
+        kp_count_threshold=kp_count_threshold,
+        yolo_model_path=yolo_model_path,
+        yolo_conf=yolo_conf,
+        yolo_device=yolo_device,
+        seg_class_id=seg_class_id,
+        seg_iou_threshold=seg_iou_threshold,
+        seg_centroid_dist_threshold=seg_centroid_dist_threshold,
+        apply_seg_filter=False,
+    )
+
+    # ---------------------------------
+    # Simpan masing-masing hasil ke file Excel terpisah
+    # ---------------------------------
+    _save_trajectory_excel(result_yolo_filter, excel_path_yolo_filter)
+    _save_trajectory_excel(result_no_filter, excel_path_no_filter)
+
+    return {
+        "trajectory_yolo_filter": result_yolo_filter["trajectory"],
+        "trajectory_no_filter": result_no_filter["trajectory"],
+        "gt_trajectory": gt_trajectory,
+        "yolo_filter": {
+            "average_time": result_yolo_filter["average_time"],
+            "processed_frames": result_yolo_filter["processed_frames"],
+            "skipped_frames": result_yolo_filter["skipped_frames"],
+            "process_times": result_yolo_filter["process_times"],
+            "blur_list": result_yolo_filter["blur_list"],
+            "match_list": result_yolo_filter["match_list"],
+        },
+        "no_filter": {
+            "average_time": result_no_filter["average_time"],
+            "processed_frames": result_no_filter["processed_frames"],
+            "skipped_frames": result_no_filter["skipped_frames"],
+            "process_times": result_no_filter["process_times"],
+            "blur_list": result_no_filter["blur_list"],
+            "match_list": result_no_filter["match_list"],
+        },
     }
