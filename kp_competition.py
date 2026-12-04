@@ -4,7 +4,7 @@ from PIL import Image
 
 from utils import *
 st.title("Keypoints Competition")
-st.write("This page is to select which keypoint is perform best")
+st.write("This page is to select which keypoint is perform best by looking how the annotated bbox transformed by the camera transformation matrix estimation")
 
 st.header("Video Frame Folder Selection") 
 

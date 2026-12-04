@@ -5,7 +5,7 @@ import inspect
 
 from utils import *
 st.title("Keypoint SLAM Analytics")
-st.write("This page is for analyze and observe the keypoints performance")
+st.write("This page is for analyze and observe the keypoint extraction methods performance")
 
 st.header("Annotation selection") 
 annotation = st.file_uploader(
