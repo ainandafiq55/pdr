@@ -2298,3 +2298,104 @@ def process_superpoint_trajectory(
             "match_list": result_no_filter["match_list"],
         },
     }
+
+
+def _ridi_folder_categories(folder_name):
+    """Extract non-numeric category tokens from a RIDI recording folder name."""
+    categories = []
+    for token in folder_name.split("_"):
+        category = re.sub(r"\d+$", "", token).strip()
+        if category:
+            categories.append(category.lower())
+    return categories
+
+
+def get_ridi_categories(dataset_folder):
+    """Return category names found in immediate RIDI recording subfolders."""
+    dataset_folder = Path(dataset_folder).expanduser()
+    if not dataset_folder.is_dir():
+        return []
+
+    categories = {
+        category
+        for folder in dataset_folder.iterdir()
+        if folder.is_dir()
+        for category in _ridi_folder_categories(folder.name)
+    }
+    return sorted(categories)
+
+
+def get_ridi_folder_names(dataset_folder):
+    """Return names of immediate recording subfolders in a RIDI dataset."""
+    dataset_folder = Path(dataset_folder).expanduser()
+    if not dataset_folder.is_dir():
+        return []
+
+    return sorted(
+        (folder.name for folder in dataset_folder.iterdir() if folder.is_dir()),
+        key=str.lower,
+    )
+
+
+def load_ridi_trajectories(dataset_folder, category_filter="All", folder_filter=None):
+    """Load RIDI ground-truth XY trajectories and their traveled distances."""
+    dataset_folder = Path(dataset_folder).expanduser()
+    if not dataset_folder.is_dir():
+        return [], [f"Dataset folder does not exist: {dataset_folder}"]
+
+    trajectories = []
+    errors = []
+
+    recording_folders = sorted(
+        (folder for folder in dataset_folder.iterdir() if folder.is_dir()),
+        key=lambda folder: folder.name.lower(),
+    )
+
+    for recording_folder in recording_folders:
+        if folder_filter is not None and recording_folder.name != folder_filter:
+            continue
+
+        folder_categories = _ridi_folder_categories(recording_folder.name)
+        if category_filter != "All" and category_filter.lower() not in folder_categories:
+            continue
+
+        preferred_csv = recording_folder / "processed" / "data.csv"
+        if preferred_csv.is_file():
+            data_path = preferred_csv
+        else:
+            candidates = sorted(recording_folder.rglob("data.csv"))
+            if not candidates:
+                errors.append(f"{recording_folder.name}: processed/data.csv was not found.")
+                continue
+            data_path = candidates[0]
+
+        try:
+            data = pd.read_csv(data_path)
+            required_columns = {"pos_x", "pos_y"}
+            missing_columns = required_columns.difference(data.columns)
+            if missing_columns:
+                missing = ", ".join(sorted(missing_columns))
+                errors.append(f"{recording_folder.name}: missing columns {missing}.")
+                continue
+
+            positions = data[["pos_x", "pos_y"]].apply(
+                pd.to_numeric,
+                errors="coerce",
+            ).dropna().to_numpy(dtype=np.float64)
+            if len(positions) < 2:
+                errors.append(f"{recording_folder.name}: fewer than two valid positions.")
+                continue
+
+            relative_positions = positions - positions[0]
+            step_distances = np.linalg.norm(np.diff(positions, axis=0), axis=1)
+            trajectories.append(
+                {
+                    "folder_name": recording_folder.name,
+                    "positions": relative_positions,
+                    "total_distance_m": float(np.sum(step_distances)),
+                }
+            )
+        except Exception as error:
+            errors.append(f"{recording_folder.name}: could not read trajectory ({error}).")
+
+    return trajectories, errors
