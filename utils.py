@@ -2337,6 +2337,260 @@ def get_ridi_folder_names(dataset_folder):
     )
 
 
+def load_ridi_imu_recording(recording_folder):
+    """Load RIDI accelerometer, gyroscope, and detected step timestamps."""
+    recording_folder = Path(recording_folder).expanduser()
+    streams = {}
+    errors = []
+
+    for file_name, stream_name in (("linacce.txt", "Acceleration"), ("gyro.txt", "Angular velocity")):
+        file_path = recording_folder / file_name
+        if not file_path.is_file():
+            errors.append(f"{file_name} was not found.")
+            continue
+        try:
+            data = pd.read_csv(
+                file_path,
+                sep=r"\s+",
+                comment="#",
+                header=None,
+                names=["timestamp", "X", "Y", "Z"],
+                usecols=[0, 1, 2, 3],
+            )
+            for column in ("timestamp", "X", "Y", "Z"):
+                data[column] = pd.to_numeric(data[column], errors="coerce")
+            data = data.dropna().sort_values("timestamp").drop_duplicates("timestamp")
+            if data.empty:
+                errors.append(f"{file_name} contains no valid samples.")
+                continue
+            data["time"] = (data["timestamp"] - data["timestamp"].iloc[0]) / 1_000_000_000.0
+            data.attrs["label"] = stream_name
+            streams[stream_name] = data.reset_index(drop=True)
+        except (OSError, ValueError, pd.errors.ParserError) as error:
+            errors.append(f"Could not read {file_name}: {error}")
+
+    step_path = recording_folder / "step.txt"
+    steps = pd.DataFrame(columns=["timestamp", "step"])
+    if not step_path.is_file():
+        errors.append("step.txt was not found.")
+    else:
+        try:
+            steps = pd.read_csv(
+                step_path,
+                sep=r"\s+",
+                comment="#",
+                header=None,
+                names=["timestamp", "step"],
+                usecols=[0, 1],
+            )
+            steps["timestamp"] = pd.to_numeric(steps["timestamp"], errors="coerce")
+            steps["step"] = pd.to_numeric(steps["step"], errors="coerce")
+            steps = steps.dropna().sort_values("step").reset_index(drop=True)
+        except (OSError, ValueError, pd.errors.ParserError) as error:
+            errors.append(f"Could not read step.txt: {error}")
+
+    return streams, steps, errors
+
+
+def smooth_ridi_imu_stream(data, window_size=5):
+    """Return an IMU stream with centered rolling-mean axis values."""
+    smoothed_data = data.copy()
+    for axis_name in ("X", "Y", "Z"):
+        smoothed_data[axis_name] = smoothed_data[axis_name].rolling(
+            window=window_size,
+            center=True,
+            min_periods=1,
+        ).mean()
+    return smoothed_data
+
+
+def get_ridi_step_time_range(steps, starting_step, ending_step, sensor_timestamps):
+    """Return inclusive timestamp bounds for a selected RIDI step range."""
+    if not sensor_timestamps:
+        return None, None
+
+    first_timestamp = min(sensor_timestamps)
+    last_timestamp = max(sensor_timestamps)
+    if steps.empty:
+        return first_timestamp, last_timestamp
+
+    first_number = int(steps["step"].iloc[0])
+    last_number = int(steps["step"].iloc[-1])
+
+    start_time = first_timestamp
+    if starting_step > first_number:
+        previous = steps.loc[steps["step"] == starting_step - 1, "timestamp"]
+        if not previous.empty:
+            start_time = float(previous.iloc[0])
+
+    end_time = last_timestamp
+    if ending_step < last_number:
+        following = steps.loc[steps["step"] == ending_step + 1, "timestamp"]
+        if not following.empty:
+            end_time = float(following.iloc[0])
+
+    return start_time, end_time
+
+
+def load_ridi_orientation(recording_folder):
+    """Load normalized xyzw phone orientation quaternions from a RIDI recording."""
+    recording_folder = Path(recording_folder).expanduser()
+    orientation_path = recording_folder / "orientation.txt"
+    if not orientation_path.is_file():
+        return pd.DataFrame(), f"orientation.txt was not found in {recording_folder}."
+
+    try:
+        data = pd.read_csv(
+            orientation_path,
+            sep=r"\s+",
+            comment="#",
+            header=None,
+            names=["timestamp", "x", "y", "z", "w"],
+            usecols=[0, 1, 2, 3, 4],
+        )
+        for column in ("timestamp", "x", "y", "z", "w"):
+            data[column] = pd.to_numeric(data[column], errors="coerce")
+        data = data.dropna().sort_values("timestamp").drop_duplicates("timestamp")
+        if data.empty:
+            return pd.DataFrame(), "orientation.txt contains no valid quaternion samples."
+
+        quaternion_values = data[["x", "y", "z", "w"]].to_numpy(dtype=np.float64)
+        quaternion_norms = np.linalg.norm(quaternion_values, axis=1)
+        valid_quaternions = quaternion_norms > 0
+        data = data.loc[valid_quaternions].copy()
+        quaternion_norms = quaternion_norms[valid_quaternions]
+        if data.empty:
+            return pd.DataFrame(), "orientation.txt contains no non-zero quaternions."
+
+        data[["x", "y", "z", "w"]] = (
+            data[["x", "y", "z", "w"]].to_numpy(dtype=np.float64)
+            / quaternion_norms[:, None]
+        )
+        data["time"] = (data["timestamp"] - data["timestamp"].iloc[0]) / 1_000_000_000.0
+        return data.reset_index(drop=True), None
+    except (OSError, ValueError, pd.errors.ParserError) as error:
+        return pd.DataFrame(), f"Could not read orientation.txt: {error}"
+
+
+def load_ridi_pose_with_orientation(recording_folder):
+    """Load pose positions and align phone orientations to the first pose frame."""
+    recording_folder = Path(recording_folder).expanduser()
+    pose_path = recording_folder / "pose.txt"
+    if not pose_path.is_file():
+        return pd.DataFrame(), f"pose.txt was not found in {recording_folder}."
+
+    try:
+        pose = pd.read_csv(
+            pose_path,
+            sep=r"\s+",
+            comment="#",
+            header=None,
+            names=["timestamp", "x", "y", "z", "qx", "qy", "qz", "qw"],
+            usecols=range(8),
+        )
+        for column in pose.columns:
+            pose[column] = pd.to_numeric(pose[column], errors="coerce")
+        pose = pose.dropna().sort_values("timestamp").drop_duplicates("timestamp")
+        if pose.empty:
+            return pd.DataFrame(), "pose.txt contains no valid pose samples."
+
+        orientation, orientation_error = load_ridi_orientation(recording_folder)
+        if orientation_error:
+            return pd.DataFrame(), orientation_error
+
+        pose_quaternions = pose[["qx", "qy", "qz", "qw"]].to_numpy(dtype=np.float64)
+        pose_norms = np.linalg.norm(pose_quaternions, axis=1)
+        valid_pose_quaternions = pose_norms > 0
+        pose = pose.loc[valid_pose_quaternions].reset_index(drop=True)
+        pose_quaternions = pose_quaternions[valid_pose_quaternions] / pose_norms[
+            valid_pose_quaternions, None
+        ]
+        if pose.empty:
+            return pd.DataFrame(), "pose.txt contains no non-zero pose quaternions."
+
+        orientation_times = orientation["timestamp"].to_numpy(dtype=np.float64)
+        pose_times = pose["timestamp"].to_numpy(dtype=np.float64)
+        right_indices = np.searchsorted(orientation_times, pose_times, side="left")
+        right_indices = np.clip(right_indices, 0, len(orientation_times) - 1)
+        left_indices = np.maximum(right_indices - 1, 0)
+        left_differences = np.abs(pose_times - orientation_times[left_indices])
+        right_differences = np.abs(pose_times - orientation_times[right_indices])
+        nearest_indices = np.where(
+            left_differences <= right_differences,
+            left_indices,
+            right_indices,
+        )
+
+        orientation_quaternions = orientation[
+            ["x", "y", "z", "w"]
+        ].to_numpy(dtype=np.float64)[nearest_indices]
+        initial_orientation = orientation_quaternions[0]
+        initial_pose = pose_quaternions[0]
+
+        # Compose q_pose_initial * inverse(q_orientation_initial) as a fixed frame alignment.
+        inverse_initial_orientation = np.array(
+            [
+                -initial_orientation[0],
+                -initial_orientation[1],
+                -initial_orientation[2],
+                initial_orientation[3],
+            ]
+        )
+        alignment_vector = (
+            initial_pose[3] * inverse_initial_orientation[:3]
+            + inverse_initial_orientation[3] * initial_pose[:3]
+            + np.cross(initial_pose[:3], inverse_initial_orientation[:3])
+        )
+        alignment_scalar = (
+            initial_pose[3] * inverse_initial_orientation[3]
+            - np.dot(initial_pose[:3], inverse_initial_orientation[:3])
+        )
+        alignment = np.append(alignment_vector, alignment_scalar)
+
+        aligned_vector = (
+            alignment[3] * orientation_quaternions[:, :3]
+            + orientation_quaternions[:, 3, None] * alignment[:3]
+            + np.cross(alignment[:3], orientation_quaternions[:, :3])
+        )
+        aligned_scalar = (
+            alignment[3] * orientation_quaternions[:, 3]
+            - np.sum(alignment[:3] * orientation_quaternions[:, :3], axis=1)
+        )
+        aligned_quaternions = np.column_stack((aligned_vector, aligned_scalar))
+        aligned_norms = np.linalg.norm(aligned_quaternions, axis=1)
+        aligned_quaternions = aligned_quaternions / aligned_norms[:, None]
+
+        # Rotate device -Z into the pose/world frame for the direction arrow.
+        device_forward = np.array([0.0, 0.0, -1.0])
+        quaternion_vectors = aligned_quaternions[:, :3]
+        first_cross = np.cross(quaternion_vectors, device_forward)
+        forward_vectors = device_forward + 2 * (
+            aligned_quaternions[:, 3, None] * first_cross
+            + np.cross(quaternion_vectors, first_cross)
+        )
+        horizontal_forward = forward_vectors[:, :2]
+        horizontal_norms = np.linalg.norm(horizontal_forward, axis=1)
+        valid_headings = horizontal_norms > 1e-8
+        horizontal_forward[valid_headings] /= horizontal_norms[valid_headings, None]
+        horizontal_forward[~valid_headings] = np.nan
+
+        positions = pose[["x", "y"]].to_numpy(dtype=np.float64)
+        relative_positions = positions - positions[0]
+        result = pd.DataFrame(
+            {
+                "timestamp": pose_times,
+                "time": (pose_times - pose_times[0]) / 1_000_000_000.0,
+                "x": relative_positions[:, 0],
+                "y": relative_positions[:, 1],
+                "forward_x": horizontal_forward[:, 0],
+                "forward_y": horizontal_forward[:, 1],
+            }
+        )
+        return result, None
+    except (OSError, ValueError, pd.errors.ParserError) as error:
+        return pd.DataFrame(), f"Could not read pose/orientation data: {error}"
+
+
 def load_ridi_trajectories(dataset_folder, category_filter="All", folder_filter=None):
     """Load RIDI ground-truth XY trajectories and their traveled distances."""
     dataset_folder = Path(dataset_folder).expanduser()
