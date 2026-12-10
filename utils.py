@@ -2337,6 +2337,78 @@ def get_ridi_folder_names(dataset_folder):
     )
 
 
+def load_ridi_step_length_comparison_errors(results_folder):
+    """Load per-step absolute errors and infer estimator methods from CSV names."""
+    results_folder = Path(results_folder).expanduser()
+    if not results_folder.is_dir():
+        return pd.DataFrame(), [f"Results folder does not exist: {results_folder}"]
+
+    csv_files = sorted(results_folder.glob("*.csv"), key=lambda path: path.name.lower())
+    if not csv_files:
+        return pd.DataFrame(), [f"No CSV files were found in {results_folder}."]
+
+    records = []
+    errors = []
+    method_names = {
+        "weinberg": "Weinberg",
+        "kim": "Kim",
+        "alvarez": "Alvarez",
+    }
+
+    for csv_path in csv_files:
+        method_key = csv_path.stem.rsplit("_", 1)[-1].strip().lower()
+        method_name = method_names.get(method_key, method_key.replace("-", " ").title())
+        try:
+            data = pd.read_csv(csv_path)
+        except (OSError, ValueError, pd.errors.ParserError) as error:
+            errors.append(f"{csv_path.name}: could not be read ({error}).")
+            continue
+
+        normalized_columns = {
+            str(column).strip().casefold(): column for column in data.columns
+        }
+        error_column = normalized_columns.get("absolute error (m)")
+        if error_column is None:
+            error_column = next(
+                (
+                    column
+                    for normalized_name, column in normalized_columns.items()
+                    if "absolute error" in normalized_name
+                ),
+                None,
+            )
+        if error_column is None:
+            errors.append(f"{csv_path.name}: Absolute Error column was not found.")
+            continue
+
+        step_column = normalized_columns.get("detected step")
+        absolute_errors = pd.to_numeric(data[error_column], errors="coerce")
+        if step_column is None:
+            step_orders = pd.Series(np.arange(1, len(data) + 1), index=data.index)
+        else:
+            step_text = data[step_column].astype(str)
+            extracted_steps = step_text.str.extract(r"(\d+)", expand=False)
+            step_orders = pd.to_numeric(extracted_steps, errors="coerce")
+            fallback_orders = pd.Series(np.arange(1, len(data) + 1), index=data.index)
+            step_orders = step_orders.fillna(fallback_orders)
+
+        valid_rows = absolute_errors.notna() & step_orders.notna()
+        for row_index in data.index[valid_rows]:
+            records.append(
+                {
+                    "Step order": int(step_orders.loc[row_index]),
+                    "Method": method_name,
+                    "Absolute error (m)": float(absolute_errors.loc[row_index]),
+                    "Source file": csv_path.name,
+                }
+            )
+
+    return pd.DataFrame(
+        records,
+        columns=["Step order", "Method", "Absolute error (m)", "Source file"],
+    ), errors
+
+
 def load_ridi_imu_recording(recording_folder):
     """Load RIDI accelerometer, gyroscope, and detected step timestamps."""
     recording_folder = Path(recording_folder).expanduser()
@@ -2402,6 +2474,349 @@ def smooth_ridi_imu_stream(data, window_size=5):
             min_periods=1,
         ).mean()
     return smoothed_data
+
+
+def load_ridi_step_length_recording(recording_folder):
+    """Load RIDI pose, detected steps, and linear acceleration for step analysis."""
+    recording_folder = Path(recording_folder).expanduser()
+    file_specs = {
+        "pose.txt": (["timestamp", "x", "y", "z", "qx", "qy", "qz", "qw"], 8),
+        "linacce.txt": (["timestamp", "X", "Y", "Z"], 4),
+    }
+    loaded = {}
+
+    for file_name, (columns, column_count) in file_specs.items():
+        file_path = recording_folder / file_name
+        if not file_path.is_file():
+            return None, None, None, f"{file_name} was not found in {recording_folder}."
+        try:
+            data = pd.read_csv(
+                file_path,
+                sep=r"\s+",
+                comment="#",
+                header=None,
+                names=columns,
+                usecols=range(column_count),
+            )
+            for column in columns:
+                data[column] = pd.to_numeric(data[column], errors="coerce")
+            data = data.dropna().sort_values("timestamp").drop_duplicates("timestamp")
+            if data.empty:
+                return None, None, None, f"{file_name} contains no valid data."
+            loaded[file_name] = data.reset_index(drop=True)
+        except (OSError, ValueError, pd.errors.ParserError) as error:
+            return None, None, None, f"Could not read {file_name}: {error}"
+
+    pose = loaded["pose.txt"]
+    step_path = recording_folder / "step.txt"
+    steps = pd.DataFrame(columns=["timestamp", "step"])
+    if step_path.is_file():
+        try:
+            steps = pd.read_csv(
+                step_path,
+                sep=r"\s+",
+                comment="#",
+                header=None,
+                names=["timestamp", "step"],
+                usecols=[0, 1],
+            )
+            steps["timestamp"] = pd.to_numeric(steps["timestamp"], errors="coerce")
+            steps["step"] = pd.to_numeric(steps["step"], errors="coerce")
+            steps = steps.dropna().sort_values("step").reset_index(drop=True)
+        except (OSError, ValueError, pd.errors.ParserError):
+            steps = pd.DataFrame(columns=["timestamp", "step"])
+    imu = loaded["linacce.txt"]
+    pose["time"] = (pose["timestamp"] - pose["timestamp"].iloc[0]) / 1_000_000_000.0
+    imu["time"] = (imu["timestamp"] - pose["timestamp"].iloc[0]) / 1_000_000_000.0
+    return pose, steps, imu, None
+
+
+def get_ridi_step_analysis_range(steps, pose, starting_step, ending_step):
+    """Map selected step bounds to nearest pose timestamps for analysis filtering."""
+    if steps.empty or pose.empty:
+        raise ValueError("Both step.txt and pose.txt must contain valid samples.")
+
+    step_values = steps["step"].astype(int).to_numpy()
+    start_matches = np.flatnonzero(step_values == int(starting_step))
+    end_matches = np.flatnonzero(step_values == int(ending_step))
+    if len(start_matches) == 0 or len(end_matches) == 0:
+        raise ValueError("The selected step is missing from step.txt.")
+
+    first_pose_timestamp = float(pose["timestamp"].iloc[0])
+    last_pose_timestamp = float(pose["timestamp"].iloc[-1])
+    start_step_index = int(start_matches[0])
+    end_step_index = int(end_matches[0])
+
+    if start_step_index == 0:
+        requested_start_timestamp = first_pose_timestamp
+    else:
+        requested_start_timestamp = float(steps["timestamp"].iloc[start_step_index - 1])
+
+    if end_step_index == len(steps) - 1:
+        requested_end_timestamp = last_pose_timestamp
+    else:
+        requested_end_timestamp = float(steps["timestamp"].iloc[end_step_index + 1])
+
+    pose_timestamps = pose["timestamp"].to_numpy(dtype=np.float64)
+
+    def nearest_pose_index(timestamp):
+        insertion_index = int(np.searchsorted(pose_timestamps, timestamp, side="left"))
+        candidates = [
+            min(max(insertion_index - 1, 0), len(pose_timestamps) - 1),
+            min(max(insertion_index, 0), len(pose_timestamps) - 1),
+        ]
+        return min(candidates, key=lambda index: abs(pose_timestamps[index] - timestamp))
+
+    start_pose_index = nearest_pose_index(requested_start_timestamp)
+    end_pose_index = nearest_pose_index(requested_end_timestamp)
+    if end_pose_index < start_pose_index:
+        raise ValueError("The ending step must be at or after the starting step.")
+
+    return {
+        "start_pose_index": start_pose_index,
+        "end_pose_index": end_pose_index,
+        "start_timestamp": float(pose_timestamps[start_pose_index]),
+        "end_timestamp": float(pose_timestamps[end_pose_index]),
+    }
+
+
+def get_ridi_time_analysis_range(pose, starting_time, ending_time):
+    """Map relative pose times to nearest pose samples for analysis filtering."""
+    if pose.empty:
+        raise ValueError("pose.txt must contain valid samples.")
+    if starting_time < 0 or ending_time < starting_time:
+        raise ValueError("The time range must start at or after zero and end after its start.")
+
+    pose_timestamps = pose["timestamp"].to_numpy(dtype=np.float64)
+    first_timestamp = float(pose_timestamps[0])
+    requested_start = first_timestamp + float(starting_time) * 1_000_000_000.0
+    requested_end = first_timestamp + float(ending_time) * 1_000_000_000.0
+    requested_start = np.clip(requested_start, pose_timestamps[0], pose_timestamps[-1])
+    requested_end = np.clip(requested_end, pose_timestamps[0], pose_timestamps[-1])
+
+    def nearest_pose_index(timestamp):
+        insertion_index = int(np.searchsorted(pose_timestamps, timestamp, side="left"))
+        candidates = [
+            min(max(insertion_index - 1, 0), len(pose_timestamps) - 1),
+            min(max(insertion_index, 0), len(pose_timestamps) - 1),
+        ]
+        return min(candidates, key=lambda index: abs(pose_timestamps[index] - timestamp))
+
+    start_pose_index = nearest_pose_index(requested_start)
+    end_pose_index = nearest_pose_index(requested_end)
+    if end_pose_index < start_pose_index:
+        raise ValueError("Ending time must be at or after starting time.")
+
+    return {
+        "start_pose_index": start_pose_index,
+        "end_pose_index": end_pose_index,
+        "start_timestamp": float(pose_timestamps[start_pose_index]),
+        "end_timestamp": float(pose_timestamps[end_pose_index]),
+    }
+
+
+def detect_ridi_steps_and_ranges(imu, start_timestamp, end_timestamp, parameters):
+    """Detect positive-Y acceleration peaks and find their valley-to-peak ranges."""
+    from scipy.signal import find_peaks
+
+    analysis_imu = imu[
+        (imu["timestamp"] >= start_timestamp)
+        & (imu["timestamp"] <= end_timestamp)
+    ].copy().reset_index(drop=True)
+    if len(analysis_imu) < 3:
+        return analysis_imu, pd.DataFrame(), "The selected analysis range has too few IMU samples."
+
+    timestamps = analysis_imu["timestamp"].to_numpy(dtype=np.float64)
+    time_seconds = analysis_imu["time"].to_numpy(dtype=np.float64)
+    sample_intervals = np.diff(timestamps) / 1_000_000_000.0
+    positive_intervals = sample_intervals[sample_intervals > 0]
+    if len(positive_intervals) == 0:
+        return analysis_imu, pd.DataFrame(), "Could not determine the IMU sampling interval."
+
+    sample_interval = float(np.median(positive_intervals))
+    sampling_rate = 1.0 / sample_interval
+    vertical_acceleration = analysis_imu["Y"].to_numpy(dtype=np.float64)
+    signal = pd.Series(vertical_acceleration)
+    smoothed_acceleration = signal.rolling(
+        window=max(1, int(parameters["smoothing_window"])),
+        center=True,
+        min_periods=1,
+    ).mean()
+    analysis_imu["vertical_acceleration"] = vertical_acceleration
+    analysis_imu["vertical_acceleration_smooth"] = smoothed_acceleration.to_numpy()
+
+    threshold = np.full(len(analysis_imu), float(parameters["min_peak_threshold"]))
+    if parameters["adaptive_threshold"]:
+        adaptive_window = max(3, int(parameters["adaptive_window_samples"]))
+        smooth_series = pd.Series(analysis_imu["vertical_acceleration_smooth"])
+        baseline = smooth_series.rolling(
+            window=adaptive_window,
+            center=True,
+            min_periods=1,
+        ).median()
+        variation = smooth_series.rolling(
+            window=adaptive_window,
+            center=True,
+            min_periods=1,
+        ).std().fillna(0.0)
+        adaptive_threshold = baseline + float(parameters["adaptive_threshold_factor"]) * variation
+        threshold = np.maximum(threshold, adaptive_threshold.to_numpy())
+    analysis_imu["peak_threshold"] = threshold
+
+    standstill_window_samples = max(
+        3,
+        int(round(float(parameters["standstill_window_seconds"]) * sampling_rate)),
+    )
+    local_variation = signal.rolling(
+        window=standstill_window_samples,
+        center=True,
+        min_periods=1,
+    ).std().fillna(0.0).to_numpy()
+    standstill_mask = local_variation < float(parameters["standstill_threshold"])
+
+    min_distance_samples = max(
+        1,
+        int(np.ceil(float(parameters["min_step_interval_seconds"]) * sampling_rate)),
+    )
+    candidate_peaks, _ = find_peaks(
+        analysis_imu["vertical_acceleration_smooth"].to_numpy(),
+        distance=min_distance_samples,
+        height=threshold,
+        prominence=float(parameters["min_prominence"]),
+    )
+    detected_peaks = [peak for peak in candidate_peaks if not standstill_mask[peak]]
+
+    step_ranges = []
+    search_start = 0
+    smoothed_values = analysis_imu["vertical_acceleration_smooth"].to_numpy()
+    for step_number, peak_index in enumerate(detected_peaks, start=1):
+        search_values = smoothed_values[search_start:peak_index]
+        valley_index = None
+        valley_threshold = (
+            float(smoothed_values[peak_index])
+            * float(parameters.get("minimum_valley_threshold_multiplier", -0.4))
+        )
+        if len(search_values) > 0:
+            valley_candidates, _ = find_peaks(-search_values)
+            if len(valley_candidates) < 2:
+                valley_candidates = np.argsort(search_values)[: min(2, len(search_values))]
+            else:
+                valley_candidates = valley_candidates[
+                    np.argsort(search_values[valley_candidates])[:2]
+                ]
+
+            valley_indices = search_start + valley_candidates
+            valid_valleys = valley_indices[
+                smoothed_values[valley_indices] <= valley_threshold
+            ]
+            if len(valid_valleys) > 0:
+                valley_index = int(valid_valleys[np.argmin(peak_index - valid_valleys)])
+
+        step_ranges.append(
+            {
+                "step": step_number,
+                "range_valid": valley_index is not None,
+                "start_index": np.nan if valley_index is None else valley_index,
+                "end_index": int(peak_index),
+                "start_timestamp": np.nan if valley_index is None else float(timestamps[valley_index]),
+                "end_timestamp": float(timestamps[peak_index]),
+                "start_time": np.nan if valley_index is None else float(time_seconds[valley_index]),
+                "end_time": float(time_seconds[peak_index]),
+                "peak_time": float(time_seconds[peak_index]),
+                "peak_value": float(smoothed_values[peak_index]),
+                "valley_threshold": valley_threshold,
+            }
+        )
+        search_start = peak_index + 1
+
+    step_range_columns = [
+        "step",
+        "range_valid",
+        "start_index",
+        "end_index",
+        "start_timestamp",
+        "end_timestamp",
+        "start_time",
+        "end_time",
+        "peak_time",
+        "peak_value",
+        "valley_threshold",
+    ]
+    return analysis_imu, pd.DataFrame(step_ranges, columns=step_range_columns), None
+
+
+def estimate_ridi_step_length(step_range, imu_signal, method, k1, k2=None):
+    """Estimate step length using Weinberg, Kim, or Alvarez signal features."""
+    if not bool(step_range.get("range_valid", True)):
+        return np.nan
+    start_index = int(step_range["start_index"])
+    end_index = int(step_range["end_index"])
+    acceleration = imu_signal["vertical_acceleration_smooth"].iloc[
+        start_index : end_index + 1
+    ].to_numpy(dtype=np.float64)
+    if len(acceleration) == 0:
+        return np.nan
+
+    if method == "Weinberg":
+        feature = max(float(np.max(acceleration) - np.min(acceleration)), 0.0) ** 0.25
+        return float(k1 * feature)
+    if method == "Kim":
+        feature = float(np.mean(np.abs(acceleration))) ** (1.0 / 3.0)
+        return float(k1 * feature)
+    if method == "Alvarez":
+        duration = float(step_range["end_time"] - step_range["start_time"])
+        if duration <= 0:
+            return np.nan
+        return float(k1 / duration + k2)
+    raise ValueError(f"Unsupported step length method: {method}")
+
+
+def get_ridi_ground_truth_distance(pose, start_timestamp, end_timestamp):
+    """Sum XY ground-truth displacement between nearest pose samples to two times."""
+    timestamps = pose["timestamp"].to_numpy(dtype=np.float64)
+    if len(timestamps) == 0:
+        return np.nan
+
+    def nearest_pose_index(timestamp):
+        insertion_index = int(np.searchsorted(timestamps, timestamp, side="left"))
+        candidates = [
+            min(max(insertion_index - 1, 0), len(timestamps) - 1),
+            min(max(insertion_index, 0), len(timestamps) - 1),
+        ]
+        return min(candidates, key=lambda index: abs(timestamps[index] - timestamp))
+
+    start_index = nearest_pose_index(start_timestamp)
+    end_index = nearest_pose_index(end_timestamp)
+    if end_index <= start_index:
+        return 0.0
+    positions = pose[["x", "y"]].to_numpy(dtype=np.float64)[start_index : end_index + 1]
+    return float(np.linalg.norm(np.diff(positions, axis=0), axis=1).sum())
+
+
+def get_ridi_ground_truth_step_distance(
+    pose,
+    steps,
+    detected_step_timestamp,
+    start_timestamp_override=None,
+):
+    """Measure XY distance from the preceding GT step event to the detected step time."""
+    if start_timestamp_override is not None:
+        start_timestamp = float(start_timestamp_override)
+    elif steps.empty:
+        return np.nan
+    else:
+        step_timestamps = steps["timestamp"].to_numpy(dtype=np.float64)
+        matched_step_index = int(np.argmin(np.abs(step_timestamps - detected_step_timestamp)))
+        start_timestamp = (
+            float(pose["timestamp"].iloc[0])
+            if matched_step_index == 0
+            else float(step_timestamps[matched_step_index - 1])
+        )
+    return get_ridi_ground_truth_distance(
+        pose,
+        start_timestamp,
+        detected_step_timestamp,
+    )
 
 
 def get_ridi_step_time_range(steps, starting_step, ending_step, sensor_timestamps):

@@ -19,8 +19,10 @@ pages = {
     "RIDI":[
         st.Page("ridi_traj_visualization.py", title="GT trajectory visualization", icon="🔎"),
         st.Page("ridi_traj_orientation_visualization.py", title="GT trajectory with orientation visualization", icon="➡️"),
-        st.Page("ridi_imu_visualization.py", title="IMU visualization", icon="🧐"),
         st.Page("ridi_orientation_visualization.py", title="Orientation visualization", icon="🧭"),
+        st.Page("ridi_imu_visualization.py", title="IMU visualization", icon="🧐"),
+        st.Page("ridi_imu_vertical_step_detection.py", title="IMU step detection", icon="👟"),
+        st.Page("ridi_straight_walk_analysis.py", title="Straight walk analysis", icon="📝"),
     ],
 }
 

@@ -11,7 +11,7 @@ from utils import get_ridi_folder_names, load_ridi_pose_with_orientation
 
 st.title("RIDI Trajectory with Orientation Visualization")
 st.write(
-    "Create a ground-truth trajectory video with the phone heading aligned from RIDI pose and orientation data."
+    "Create a ground-truth trajectory video with the phone heading aligned from RIDI pose and orientation data. Only body data available due to the phone's orientation variety."
 )
 
 dataset_path = st.text_input(
